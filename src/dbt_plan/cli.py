@@ -1647,6 +1647,17 @@ def _do_check(args: argparse.Namespace) -> int:
             )
         )
 
+    # An active SQL model absent from current compiled SQL is uncompiled, not deleted.
+    model_diffs = [
+        d
+        for d in model_diffs
+        if not (
+            d.status == "removed"
+            and d.model_name in model_names
+            and d.model_name not in non_sql_names
+        )
+    ]
+
     # dbt can leave earlier compiled SQL behind after a model disappears.
     deleted = {
         node.name

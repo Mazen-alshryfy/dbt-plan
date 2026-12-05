@@ -223,3 +223,24 @@ class TestARemovedDownstreamCannotBreak:
             columns_read_of=lambda d, m: ["b"],
         )
         assert updated[0].downstream_impacts == []
+
+
+def test_missing_compiled_sql_with_active_manifest_node_is_uncompiled_not_removed(
+    tmp_path, capsys
+):
+    project = _project(tmp_path, base_models=["keep", "missing"], current_models=["keep", "missing"])
+    (project / "target" / "compiled" / "p" / "models" / "missing.sql").unlink()
+
+    assert _check(project, format="json") == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["uncompiled_models"] == ["missing"]
+    assert report["models"] == []
+    assert not any(
+        f.get("rule_code") == "ddl.model_removed" for f in report.get("findings", [])
+    )
+    assert any(
+        f.get("rule_code") == "input.refusal"
+        and (f.get("evidence") or {}).get("reason_code") == "missing_compiled_sql"
+        for f in report.get("findings", [])
+    )
+
