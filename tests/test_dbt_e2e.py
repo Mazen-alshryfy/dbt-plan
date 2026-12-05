@@ -56,10 +56,24 @@ def _dbt_compile(project_dir: Path):
     assert result.returncode == 0, f"dbt compile failed: {result.stderr}"
 
 
-def _dbt_plan(args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess:
-    """Run dbt-plan CLI."""
+def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of os.environ without ambient DBT_PLAN_* overrides."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DBT_PLAN_")}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _dbt_plan(
+    args: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess:
+    """Run dbt-plan CLI with an isolated default policy environment."""
     return subprocess.run(
         _DBT_PLAN_ARGV + args,
+        env=_clean_env(env),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -1446,16 +1460,17 @@ def test_generated_workflow_compiles_reports_and_gates_real_changes(
     head = _run_git(run_project, "rev-parse", "HEAD").strip()
     runner = tmp_path / "runner"
     runner.mkdir()
-    env = {
-        **os.environ,
-        "PATH": str(_VENV_BIN) + os.pathsep + os.environ.get("PATH", ""),
-        "RUNNER_TEMP": str(runner),
-        "GITHUB_OUTPUT": str(runner / "outputs"),
-        "GITHUB_STEP_SUMMARY": str(runner / "summary"),
-        "DBT_PROFILES_DIR": str(run_project),
-        "BASE_REF": base,
-        "HEAD_REF": head,
-    }
+    env = _clean_env(
+        {
+            "PATH": str(_VENV_BIN) + os.pathsep + os.environ.get("PATH", ""),
+            "RUNNER_TEMP": str(runner),
+            "GITHUB_OUTPUT": str(runner / "outputs"),
+            "GITHUB_STEP_SUMMARY": str(runner / "summary"),
+            "DBT_PROFILES_DIR": str(run_project),
+            "BASE_REF": base,
+            "HEAD_REF": head,
+        }
+    )
     # Use this checkout's module; an editable console script can point elsewhere.
     prefix = f'dbt-plan() {{ {shlex.join(_DBT_PLAN_ARGV)} "$@"; }}\n'
     snapshot = execute("Snapshot base", run_project, env, prefix)
@@ -2000,3 +2015,42 @@ class TestPR200ReviewFixes:
         assert changed.returncode == 2, changed.stdout + changed.stderr
         assert "snapshot changed" in changed.stdout
         assert not json.loads(changed.stdout).get("stale_sources")
+
+
+def test_default_policy_ignores_ambient_env_while_explicit_override_works(
+    dbt_project, monkeypatch
+):
+    monkeypatch.setenv("DBT_PLAN_FAIL_ON", "never")
+    _dbt_compile(dbt_project)
+    snap = _dbt_plan(["snapshot", "--project-dir", str(dbt_project)])
+    assert snap.returncode == 0, snap.stderr
+
+    fct_orders = dbt_project / "models" / "marts" / "fct_orders.sql"
+    fct_orders.write_text(
+        "{{ config(\n"
+        "    materialized='incremental',\n"
+        "    on_schema_change='sync_all_columns'\n"
+        ") }}\n\n"
+        "SELECT\n"
+        "    order_id,\n"
+        "    store_id,\n"
+        "    order_date,\n"
+        "    'unknown' AS source\n"
+        "FROM {{ ref('stg_orders') }}\n",
+        encoding="utf-8",
+    )
+    _dbt_compile(dbt_project)
+
+    default_res = _dbt_plan(["check", "--project-dir", str(dbt_project)])
+    assert default_res.returncode == 1, default_res.stdout + default_res.stderr
+    assert "DROP COLUMN" in default_res.stdout
+    assert "customer_uuid" in default_res.stdout
+
+    override_res = _dbt_plan(
+        ["check", "--project-dir", str(dbt_project)],
+        env={"DBT_PLAN_FAIL_ON": "never"},
+    )
+    assert override_res.returncode == 0, override_res.stdout + override_res.stderr
+    assert "DROP COLUMN" in override_res.stdout
+    assert "customer_uuid" in override_res.stdout
+
